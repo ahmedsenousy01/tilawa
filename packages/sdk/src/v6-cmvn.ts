@@ -29,6 +29,9 @@ export class RunningCmvnBuffer {
   // Store pre-computed normalized 82-dim frames in a ring/growable buffer for O(1) crop slicing!
   private norm82: Float32Array;
   private capacity: number;
+  /** The frame `norm82` begins with; frames before `dropped` are no longer needed and go when it next fills up. */
+  private firstFrame = 0;
+  private dropped = 0;
   private prevLogE = 0;
 
   constructor(options: { windowFrames?: number; initialCapacity?: number } = {}) {
@@ -44,14 +47,26 @@ export class RunningCmvnBuffer {
     return this.totalFrames;
   }
 
+  private offsetOf(frame: number): number {
+    return (frame - this.firstFrame) * VERIFIER_FEAT_DIM;
+  }
+
   private ensureCapacity(needed: number): void {
-    if (needed <= this.capacity) return;
+    if (needed - this.firstFrame <= this.capacity) return;
+    const kept = this.norm82.subarray(this.offsetOf(this.dropped), this.offsetOf(this.totalFrames));
+    this.firstFrame = this.dropped;
     let next = this.capacity;
-    while (next < needed) next *= 2;
-    const grown = new Float32Array(next * VERIFIER_FEAT_DIM);
-    grown.set(this.norm82.subarray(0, this.totalFrames * VERIFIER_FEAT_DIM));
-    this.norm82 = grown;
-    this.capacity = next;
+    while (next < needed - this.firstFrame) next *= 2;
+    if (next > this.capacity) {
+      this.norm82 = new Float32Array(next * VERIFIER_FEAT_DIM);
+      this.capacity = next;
+    }
+    this.norm82.set(kept);
+  }
+
+  /** Forget frames before `frame`. A crop that starts before it is null from then on. */
+  dropBefore(frame: number): void {
+    this.dropped = Math.max(this.dropped, Math.min(frame, this.totalFrames));
   }
 
   /**
@@ -102,7 +117,7 @@ export class RunningCmvnBuffer {
 
       // Normalize current frame using causal sliding speech-only stats + cold-start prior.
       const totN = this.speechCount + CMVN_PRIOR_WEIGHT;
-      const outOff = this.totalFrames * VERIFIER_FEAT_DIM;
+      const outOff = this.offsetOf(this.totalFrames);
       for (let m = 0; m < MEL_BINS; m++) {
         const mean = (this.sumX[m] + priorX) / totN;
         const ex2 = (this.sumX2[m] + priorX2) / totN;
@@ -122,14 +137,14 @@ export class RunningCmvnBuffer {
 
   /** Slice a pre-normalized `[start10, end10)` crop with padding if shorter than `minFrames`. */
   slice(start10: number, end10: number, minFrames = 16, maxFrames = 420): { data: Float32Array; frames: number } | null {
-    if (this.totalFrames === 0) return null;
+    if (this.totalFrames === 0 || Math.max(0, start10) < this.dropped) return null;
     const s = Math.max(0, Math.min(start10, this.totalFrames - 1));
     let e = Math.max(s + 1, Math.min(end10, this.totalFrames));
     if (e - s > maxFrames) e = s + maxFrames;
     const rawFrames = e - s;
     const outFrames = Math.max(minFrames, rawFrames);
     const out = new Float32Array(outFrames * VERIFIER_FEAT_DIM);
-    out.set(this.norm82.subarray(s * VERIFIER_FEAT_DIM, e * VERIFIER_FEAT_DIM));
+    out.set(this.norm82.subarray(this.offsetOf(s), this.offsetOf(e)));
     return { data: out, frames: outFrames };
   }
 
@@ -160,7 +175,7 @@ export class RunningCmvnBuffer {
     relHi: number;
     exceededMaxFrames: boolean;
   } | null {
-    if (this.totalFrames === 0) return null;
+    if (this.totalFrames === 0 || Math.max(0, start10) < this.dropped) return null;
     const s = Math.max(0, Math.min(start10, this.totalFrames - 1));
     const e = Math.max(s + 1, Math.min(end10, this.totalFrames));
     const rawFrames = e - s;
@@ -171,7 +186,7 @@ export class RunningCmvnBuffer {
       const keepFrames = effEnd - s;
       const outFrames = Math.max(minFrames, keepFrames);
       const out = new Float32Array(outFrames * VERIFIER_FEAT_DIM);
-      out.set(this.norm82.subarray(s * VERIFIER_FEAT_DIM, effEnd * VERIFIER_FEAT_DIM));
+      out.set(this.norm82.subarray(this.offsetOf(s), this.offsetOf(effEnd)));
       const relLo = Math.max(0, Math.min(outFrames, maskStart10 - s));
       const relHi = Math.max(relLo, Math.min(outFrames, maskEnd10 - s));
       return { data: out, frames: outFrames, rawFrames, trimmedFrames: rawFrames, relLo, relHi, exceededMaxFrames };
@@ -202,7 +217,7 @@ export class RunningCmvnBuffer {
     const outFrames = Math.max(minFrames, keepCount);
     const out = new Float32Array(outFrames * VERIFIER_FEAT_DIM);
     for (let i = 0; i < keepCount; i++) {
-      const srcOff = kept[i] * VERIFIER_FEAT_DIM;
+      const srcOff = this.offsetOf(kept[i]);
       out.set(this.norm82.subarray(srcOff, srcOff + VERIFIER_FEAT_DIM), i * VERIFIER_FEAT_DIM);
     }
     const finalLo = relLo < 0 ? 0 : Math.min(outFrames, relLo);

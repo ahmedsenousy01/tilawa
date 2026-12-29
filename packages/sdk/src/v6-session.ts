@@ -174,6 +174,10 @@ export const DEFAULT_V6_SHIFT_10MS = -8;
 const SEAM_WORDS = 2;
 const SEAM_OVERLAP_10MS = 8;
 
+/** How far before its first locked word a timeline chunk is aligned, and how far before an aligned word its left anchor is looked for. */
+const ALIGN_LOOKBACK_10MS = 400;
+const ANCHOR_SEARCH_10MS = 600;
+
 export function refineV6TimelineFromPosteriorFrames(
   pf: PosteriorFrames | null,
   rawTimeline: readonly V6TimelineNode[],
@@ -211,7 +215,7 @@ export function refineV6TimelineFromPosteriorFrames(
     const nextChunk = ci + 1 < chunks.length ? chunks[ci + 1] : null;
     const fStart = prevChunk
       ? Math.max(pf.startFrame, Math.floor((prevChunk.at(-1)!.t10 - 10) / 4))
-      : Math.max(pf.startFrame, Math.floor((ch[0].t10 - 400) / 4));
+      : Math.max(pf.startFrame, Math.floor((ch[0].t10 - ALIGN_LOOKBACK_10MS) / 4));
     const fEnd = nextChunk
       ? Math.min(pf.endFrame, Math.ceil((nextChunk[0].t10 + 40) / 4))
       : pf.endFrame;
@@ -532,7 +536,7 @@ function findTwoSidedAnchors(
     // Always compute `prevNode` from the UNEXPANDED inner anchor so short-flank expansion never cuts out L!
     const prevNode = innerR.idx > 0 ? timeline[innerR.idx - 1] : null;
     const lower10 = prevNode ? Math.max(0, prevNode.end10 - 16) : 0;
-    const searchStart10 = Math.max(lower10, innerR.node.start10 - 600);
+    const searchStart10 = Math.max(lower10, innerR.node.start10 - ANCHOR_SEARCH_10MS);
     const f0 = Math.max(pf.startFrame, Math.floor((searchStart10 - shift10ms) / 4));
     const f1 = Math.min(pf.endFrame, Math.ceil((rEntry.node.end10 + 20 - shift10ms) / 4));
     if (rightIds.length > 0 && f1 > f0 + 4 && rEntry.node.end10 - searchStart10 <= 1500) {
@@ -636,7 +640,7 @@ function findTwoSidedAnchors(
     // Always compute `nextNode` from the UNEXPANDED inner anchor so short-flank expansion never cuts out R!
     const nextNode = innerL.idx + 1 < timeline.length ? timeline[innerL.idx + 1] : null;
     const upper10 = nextNode ? nextNode.start10 + 16 : innerL.node.end10 + 600;
-    const searchEnd10 = Math.min(upper10, innerL.node.end10 + 600);
+    const searchEnd10 = Math.min(upper10, innerL.node.end10 + ANCHOR_SEARCH_10MS);
     const f0 = Math.max(pf.startFrame, Math.floor((lEntry.node.start10 - 20 - shift10ms) / 4));
     const f1 = Math.min(pf.endFrame, Math.ceil((searchEnd10 - shift10ms) / 4));
     if (leftIds.length > 0 && f1 > f0 + 4 && searchEnd10 - lEntry.node.start10 <= 1500) {
@@ -1577,6 +1581,7 @@ export function createV6Session(opts: CreateV6SessionOptions): Session {
   let lastPronRawLen = 0;
   let alignedPrefixFrozen: V6TimelineNode[] = [];
   let frozenRawStart = 0;
+  let pronCheckedPrefix = 0; // how many words of the frozen prefix, from its start, have had their pronunciation checked
   let usedAudio = false;
   let finalMistakes: CheckerEvent[] = [];
   let queue = Promise.resolve();
@@ -1588,6 +1593,9 @@ export function createV6Session(opts: CreateV6SessionOptions): Session {
   const OPENING_BUFFER_MAX_MS = 5000;
   const LIVE_VET_LOOKAHEAD_10MS = 50; // 500 ms lookahead for flanking word onset + ±160 ms verifier context
   const LIVE_PRON_PAD_10MS = 30;     // 300 ms trailing audio after next word before live pronunciation check
+  const VET_TAIL_WORDS = 80;         // memorization vetting aligns this many recent words
+  const KEEP_AT_LEAST_10MS = 6000;   // a first lock, or a position dated before the audio's end, needs recent audio
+  const KEEP_PAD_10MS = 100;         // verifier context and stream shift around the oldest word
 
   const appendChunkBuffers = (ch: V6StreamChunk) => {
     if (ch.evidence.posteriors) pf.append(ch.evidence.posteriors);
@@ -1603,6 +1611,30 @@ export function createV6Session(opts: CreateV6SessionOptions): Session {
       vad20Buf.set(ch.vadProbs20ms, total20 * 3);
       total20 += ch.nFrames20ms;
     }
+  };
+
+  const vetTailStart = () => Math.max(0, rawTimeline.length - VET_TAIL_WORDS);
+
+  // Forgets the posteriors and verifier features that no later alignment, anchor search or crop can reach: those before
+  // the window of the oldest word still aligned, or frozen with its pronunciation unchecked. Long sessions hold minutes
+  // of them instead of the whole recitation.
+  const trimBuffers = () => {
+    let oldest10 = rawTimeline[vetTailStart()]?.t10 ?? Infinity;
+    if (verifier && pronEnabled) {
+      const isChecked = (sp: V6TimelineNode) => wasPronVerified(sp.wi, sp.start10);
+      while (pronCheckedPrefix < alignedPrefixFrozen.length && isChecked(alignedPrefixFrozen[pronCheckedPrefix])) pronCheckedPrefix++;
+      oldest10 = Math.min(
+        oldest10,
+        rawTimeline[frozenRawStart]?.t10 ?? Infinity,
+        alignedPrefixFrozen[pronCheckedPrefix]?.start10 ?? Infinity,
+      );
+    }
+    const from10 = Math.min(
+      pf.endFrame * 4 - KEEP_AT_LEAST_10MS,
+      oldest10 - ALIGN_LOOKBACK_10MS - ANCHOR_SEARCH_10MS - KEEP_PAD_10MS,
+    );
+    pf.dropBefore(Math.floor(from10 / 4));
+    listener.cmvn.dropBefore(from10);
   };
 
   const emit = (events: EngineEvent[]) => {
@@ -1783,8 +1815,7 @@ export function createV6Session(opts: CreateV6SessionOptions): Session {
       return alignedPrefixFrozen.length ? [...alignedPrefixFrozen, ...tailAligned] : tailAligned;
     }
     // For memorization vetting, align the recent 80-word tail so delayed skip confirmations keep their left anchor.
-    const tailStart = Math.max(0, rawTimeline.length - 80);
-    return refineV6TimelineFromPosteriorFrames(pf, rawTimeline.slice(tailStart), index, tokenToId, {
+    return refineV6TimelineFromPosteriorFrames(pf, rawTimeline.slice(vetTailStart()), index, tokenToId, {
       minWi: pMinWi,
       maxWi: curMaxWi,
       fillGaps: false,
@@ -1958,6 +1989,7 @@ export function createV6Session(opts: CreateV6SessionOptions): Session {
         if (verifier && pronEnabled) {
           emitted.push(...(await flushIncrementalPronunciation(false)));
         }
+        trimBuffers();
         return emitted;
       }),
     end: () =>
