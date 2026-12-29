@@ -15,7 +15,9 @@ import type {
 } from "@tilawa/core";
 import { capabilities } from "./capabilities.js";
 import type { LoadedModel } from "./model.js";
-import { createV6Session } from "./v6-session.js";
+import { createV6StreamListener } from "./v6-listener.js";
+import type { V6StreamChunk } from "./v6-listener.js";
+import { createSerialQueue, createV6Session } from "./v6-session.js";
 
 export interface SessionPolicy {
   /** A self-correction (or a recovered skip) goes `suspected` then `resolved`; count it as a mistake? Default false. */
@@ -73,8 +75,17 @@ export interface Session {
   subscribe(listener: (event: EngineEvent) => void): () => void;
   /** Microphone or file audio at any sample rate. */
   pushAudio(samples: Float32Array, sampleRate: number): Promise<EngineEvent[]>;
-  /** Drains the listener and decides every open error with full acoustic verification. */
-  end(): Promise<EngineEvent[]>;
+  /**
+   * What a listener from `Engine.startListener()` heard, in place of `pushAudio`: the session judges it with the
+   * verifier as it does audio, and the stream model doesn't run again. Push every chunk from the first one on, in order.
+   * The session's clock starts with its first chunk, so a session can join a recitation that has already begun.
+   */
+  pushChunks(chunks: readonly V6StreamChunk[]): Promise<EngineEvent[]>;
+  /**
+   * Drains the listener and decides every open error with full acoustic verification. A session fed by `pushChunks`
+   * takes the `tail` that `StreamListener.end()` gave; without it, it ends at its last chunk.
+   */
+  end(tail?: readonly V6StreamChunk[]): Promise<EngineEvent[]>;
   /** Evidence from another listener, bypassing the model (tests/replays only; do not mix with `pushAudio`). */
   pushEvidence(evidence: PhonemeEvidence): EngineEvent[];
   endEvidence(): EngineEvent[];
@@ -84,9 +95,17 @@ export interface Session {
   evidence(): PhonemeEvidence[];
 }
 
+/** The stream model on its own. What it hears can feed any number of sessions, through `Session.pushChunks`. */
+export interface StreamListener {
+  pushAudio(samples: Float32Array, sampleRate: number): Promise<V6StreamChunk[]>;
+  /** The rest of what it heard, for `Session.end`. */
+  end(): Promise<V6StreamChunk[]>;
+}
+
 export interface Engine {
   startMemorization(passage: MemorizationPassage | MemorizationRange, policy?: SessionPolicy): Session;
   startFreeRecitation(policy?: SessionPolicy): Session;
+  startListener(): StreamListener;
 }
 
 export function createEngine(options: EngineOptions): Engine {
@@ -171,6 +190,14 @@ export function createEngine(options: EngineOptions): Engine {
     },
     startFreeRecitation(policy) {
       return start("free", null, policy);
+    },
+    startListener() {
+      const listener = createV6StreamListener(streamManifest, model.backend, { features: true });
+      const serial = createSerialQueue();
+      return {
+        pushAudio: (samples, sampleRate) => serial(() => listener.pushAudio(samples, sampleRate)),
+        end: () => serial(() => listener.end()),
+      };
     },
   };
 }

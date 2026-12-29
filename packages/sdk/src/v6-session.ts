@@ -30,6 +30,7 @@ import {
 import type {
   CapabilityEvent,
   CheckerEvent,
+  DecodedPhoneme,
   EngineEvent,
   ErrorClass,
   PhonemeEvidence,
@@ -1503,6 +1504,16 @@ export interface CreateV6SessionOptions {
   onCandidate?: V6CandidateCallback;
 }
 
+/** Runs one call at a time, in the order they were made. */
+export function createSerialQueue() {
+  let queue: Promise<unknown> = Promise.resolve();
+  return <T>(f: () => Promise<T>): Promise<T> => {
+    const run = queue.then(f);
+    queue = run.catch(() => undefined);
+    return run;
+  };
+}
+
 /**
  * Full SDK `Session` implementation backed by `TilawaV6StreamListener` + `TilawaV6Verifier` + `refineV6Timeline`.
  */
@@ -1578,8 +1589,11 @@ export function createV6Session(opts: CreateV6SessionOptions): Session {
   let alignedPrefixFrozen: V6TimelineNode[] = [];
   let frozenRawStart = 0;
   let usedAudio = false;
+  // Fed by `pushChunks`: the 40 ms frame of the listener this session began at, and the phoneme still sounding there.
+  let fedFrom: number | null = null;
+  let fedOpenPhoneme: DecodedPhoneme | null = null;
   let finalMistakes: CheckerEvent[] = [];
-  let queue = Promise.resolve();
+  const serial = createSerialQueue();
   // Opening-speech buffer for free mode: retains up to the first 5 s of evidence before initial
   // tracker lock so early word-2/3 mistakes made during acquisition can be recovered & acoustically vetted.
   const openingChunks: PhonemeEvidence[] = [];
@@ -1591,6 +1605,10 @@ export function createV6Session(opts: CreateV6SessionOptions): Session {
 
   const appendChunkBuffers = (ch: V6StreamChunk) => {
     if (ch.evidence.posteriors) pf.append(ch.evidence.posteriors);
+    if (fedFrom !== null) {
+      listener.cmvn.append(ch.features10ms!);
+      fedOpenPhoneme = ch.openPhoneme;
+    }
     if (ch.nFrames20ms > 0) {
       const need = (total20 + ch.nFrames20ms) * 3;
       if (need > vad20Buf.length) {
@@ -1925,13 +1943,43 @@ export function createV6Session(opts: CreateV6SessionOptions): Session {
     return pronEvents.length ? emit(pronEvents) : [];
   };
 
-  const serial = <T>(f: () => Promise<T>) => {
-    const run = queue.then(f);
-    queue = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    return run;
+  const hear = async (chunks: readonly V6StreamChunk[]): Promise<EngineEvent[]> => {
+    const emitted: EngineEvent[] = [];
+    for (const ch of chunks) {
+      appendChunkBuffers(ch);
+      emitted.push(...stepEvidence(ch.evidence));
+    }
+    if (verifier && pendingVet.length) {
+      emitted.push(...(await flushPendingVet(false)));
+    }
+    if (verifier && pronEnabled) {
+      emitted.push(...(await flushIncrementalPronunciation(false)));
+    }
+    return emitted;
+  };
+
+  /** A chunk from another listener on this session's clock, without what sounded before it began. */
+  const onOwnClock = (ch: V6StreamChunk, from: number): V6StreamChunk => {
+    const shift = (ph: DecodedPhoneme) => ({ ...ph, start: Math.max(0, ph.start - from), end: ph.end - from });
+    const { posteriors, phonemes } = ch.evidence;
+    return {
+      ...ch,
+      evidence: {
+        ...ch.evidence,
+        phonemes: phonemes.filter((ph) => ph.end >= from).map(shift),
+        ...(posteriors && { posteriors: { ...posteriors, startFrame: posteriors.startFrame - from } }),
+      },
+      startFrame20ms: ch.startFrame20ms - from * 2,
+      openPhoneme: ch.openPhoneme && shift(ch.openPhoneme),
+    };
+  };
+
+  const receive = (chunks: readonly V6StreamChunk[]): V6StreamChunk[] => {
+    if (usedAudio && fedFrom === null) throw new Error("Cannot mix pushChunks() with pushAudio() in the same session");
+    if (chunks.some((ch) => !ch.features10ms)) throw new Error("pushChunks() takes the chunks of Engine.startListener()");
+    usedAudio = true;
+    const from = (fedFrom ??= chunks[0].startFrame20ms / 2);
+    return chunks.map((ch) => onOwnClock(ch, from));
   };
 
   return {
@@ -1945,28 +1993,22 @@ export function createV6Session(opts: CreateV6SessionOptions): Session {
     },
     pushAudio: (samples, sampleRate) =>
       serial(async () => {
+        if (fedFrom !== null) throw new Error("Cannot mix pushAudio() with pushChunks() in the same session");
         usedAudio = true;
-        const outChunks = await listener.pushAudio(samples, sampleRate);
-        const emitted: EngineEvent[] = [];
-        for (const ch of outChunks) {
-          appendChunkBuffers(ch);
-          emitted.push(...stepEvidence(ch.evidence));
-        }
-        if (verifier && pendingVet.length) {
-          emitted.push(...(await flushPendingVet(false)));
-        }
-        if (verifier && pronEnabled) {
-          emitted.push(...(await flushIncrementalPronunciation(false)));
-        }
-        return emitted;
+        return hear(await listener.pushAudio(samples, sampleRate));
       }),
-    end: () =>
+    pushChunks: (chunks) =>
+      serial(async () => (chunks.length ? hear(receive(chunks)) : [])),
+    end: (tail) =>
       serial(async () => {
-        const tailChunks = await listener.end();
+        const tailChunks = tail?.length ? receive(tail) : await listener.end();
         const emitted: EngineEvent[] = [];
         for (const ch of tailChunks) {
           appendChunkBuffers(ch);
           emitted.push(...stepEvidence(ch.evidence));
+        }
+        if (fedOpenPhoneme) {
+          emitted.push(...stepEvidence({ inventory: streamManifest.inventory, frameMs: 40, phonemes: [fedOpenPhoneme] }));
         }
         const teEnd = tracker.end();
         const ceEnd = checker.end(teEnd);

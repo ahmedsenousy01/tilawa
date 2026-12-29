@@ -53,6 +53,10 @@ export interface V6StreamChunk {
   signalQuality40ms: Float32Array;
   startFrame20ms: number;
   nFrames20ms: number;
+  /** The verifier's normalized features `[T_10 * 82]`, from a listener made with `features`. */
+  features10ms?: Float32Array;
+  /** The phoneme still sounding at the end of the chunk; `evidence` gets it once it is over. */
+  openPhoneme: DecodedPhoneme | null;
 }
 
 export interface V6StreamListener {
@@ -72,7 +76,7 @@ function makeZeroTensor(shape: number[], dtype: string): Tensor {
 export function createV6StreamListener(
   manifest: V6StreamManifest,
   backend: InferenceBackend,
-  options: { topK?: number; resetOnPauseMs?: number } = {},
+  options: { topK?: number; resetOnPauseMs?: number; features?: boolean } = {},
 ): V6StreamListener {
   const topK = options.topK ?? 5;
   const resetOnPauseMs = options.resetOnPauseMs ?? 0;
@@ -254,6 +258,8 @@ export function createV6StreamListener(
       signalQuality40ms: Float32Array.from(sigQ.subarray(0, emit40 * 2)),
       startFrame20ms: frame20,
       nFrames20ms: emit20,
+      ...(options.features && { features10ms: cmvn.slice(cmvn.length - emit10, cmvn.length, emit10)!.data }),
+      openPhoneme: prevTok === 0 ? null : { p: idToChar[prevTok], start: prevStart, end: frame40 + emit40 - 1, conf: prevPeak },
     };
 
     frame40 += emit40;
@@ -290,6 +296,7 @@ export function createV6StreamListener(
         const last = out.at(-1);
         if (last) {
           last.evidence.phonemes.push({ p: idToChar[prevTok], start: prevStart, end: Math.max(prevStart, frame40 - 1), conf: prevPeak });
+          last.openPhoneme = null;
         } else {
           out.push({
             evidence: {
@@ -302,6 +309,8 @@ export function createV6StreamListener(
             signalQuality40ms: new Float32Array(0),
             startFrame20ms: frame20,
             nFrames20ms: 0,
+            features10ms: new Float32Array(0),
+            openPhoneme: null,
           });
         }
         prevTok = 0;

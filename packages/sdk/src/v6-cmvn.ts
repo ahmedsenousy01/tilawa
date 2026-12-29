@@ -120,6 +120,14 @@ export class RunningCmvnBuffer {
     }
   }
 
+  /** Add frames another buffer has already normalized (82 values each). */
+  append(frames82: Float32Array): void {
+    const nFrames = frames82.length / VERIFIER_FEAT_DIM;
+    this.ensureCapacity(this.totalFrames + nFrames);
+    this.norm82.set(frames82, this.totalFrames * VERIFIER_FEAT_DIM);
+    this.totalFrames += nFrames;
+  }
+
   /** Slice a pre-normalized `[start10, end10)` crop with padding if shorter than `minFrames`. */
   slice(start10: number, end10: number, minFrames = 16, maxFrames = 420): { data: Float32Array; frames: number } | null {
     if (this.totalFrames === 0) return null;
